@@ -1,0 +1,300 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include "esp_camera.h"
+#include <ArduinoJson.h>
+
+/*
+  ======== CONFIGURAÇÕES ========
+*/
+
+// Wi-Fi
+const char* WIFI_SSID = "SEU_WIFI";
+const char* WIFI_PASS = "SUA_SENHA";
+
+// URL 1: API que recebe a IMAGEM e devolve a PLACA lida (JSON)
+// Exemplo esperado: {"plate":"ABC1D23"}  (você pode ajustar o parser)
+const char* LPR_API_URL = "https://SEU_DOMINIO/api/lpr";
+
+// URL 2: API que devolve a lista de placas aprovadas (JSON)
+// Exemplo esperado: {"approved":["ABC1D23","DEF4G56"]}
+// (também aceito: ["ABC1D23","DEF4G56"])
+const char* APPROVED_LIST_URL = "https://SEU_DOMINIO/api/approved-plates";
+
+// Pino de pulso (ESCOLHA UM GPIO DISPONÍVEL NA SUA ESP32-CAM)
+#define PULSE_PIN 14   // <- troque aqui se necessário (ex.: 12, 13, 15, 2 etc.)
+
+// Duração do pulso (ms) — regulável
+unsigned long pulseDurationMs = 5000;
+
+// Intervalo entre leituras (ms)
+unsigned long captureIntervalMs = 1500;
+
+// Timeout HTTP
+unsigned long httpTimeoutMs = 15000;
+
+// Se suas URLs forem HTTPS com certificado válido, pode manter true.
+// Se usar HTTPS com certificado self-signed, você provavelmente vai precisar setar false.
+bool useTlsInsecure = true; // true = client.setInsecure()
+
+/*
+  ======== CAMERA (ESP32-CAM AI Thinker) ========
+  Ajuste se seu módulo for diferente.
+*/
+#define PWDN_GPIO_NUM     32
+#define RESET_GPIO_NUM    -1
+#define XCLK_GPIO_NUM      0
+#define SIOD_GPIO_NUM     26
+#define SIOC_GPIO_NUM     27
+
+#define Y9_GPIO_NUM       35
+#define Y8_GPIO_NUM       34
+#define Y7_GPIO_NUM       39
+#define Y6_GPIO_NUM       36
+#define Y5_GPIO_NUM       21
+#define Y4_GPIO_NUM       19
+#define Y3_GPIO_NUM       18
+#define Y2_GPIO_NUM        5
+#define VSYNC_GPIO_NUM    25
+#define HREF_GPIO_NUM     23
+#define PCLK_GPIO_NUM     22
+
+
+// ======== FUNÇÕES AUXILIARES ========
+
+String normalizePlate(String p) {
+  p.toUpperCase();
+  p.trim();
+  // remove espaços e caracteres comuns
+  p.replace(" ", "");
+  p.replace("-", "");
+  p.replace("_", "");
+  p.replace(".", "");
+  return p;
+}
+
+bool connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
+    delay(300);
+  }
+  return WiFi.status() == WL_CONNECTED;
+}
+
+bool initCamera() {
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer   = LEDC_TIMER_0;
+  config.pin_d0       = Y2_GPIO_NUM;
+  config.pin_d1       = Y3_GPIO_NUM;
+  config.pin_d2       = Y4_GPIO_NUM;
+  config.pin_d3       = Y5_GPIO_NUM;
+  config.pin_d4       = Y6_GPIO_NUM;
+  config.pin_d5       = Y7_GPIO_NUM;
+  config.pin_d6       = Y8_GPIO_NUM;
+  config.pin_d7       = Y9_GPIO_NUM;
+  config.pin_xclk     = XCLK_GPIO_NUM;
+  config.pin_pclk     = PCLK_GPIO_NUM;
+  config.pin_vsync    = VSYNC_GPIO_NUM;
+  config.pin_href     = HREF_GPIO_NUM;
+  config.pin_sscb_sda = SIOD_GPIO_NUM;
+  config.pin_sscb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn     = PWDN_GPIO_NUM;
+  config.pin_reset    = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 20000000;
+
+  // Qualidade/resolução: ajuste conforme sua necessidade
+  config.pixel_format = PIXFORMAT_JPEG;
+  config.frame_size   = FRAMESIZE_VGA;   // VGA (640x480) bom ponto de partida
+  config.jpeg_quality = 12;              // menor = melhor qualidade (10-15 ok)
+  config.fb_count     = 1;
+
+  esp_err_t err = esp_camera_init(&config);
+  return (err == ESP_OK);
+}
+
+bool httpPostImageGetPlate(String &outPlate) {
+  outPlate = "";
+
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb || fb->len == 0) {
+    if (fb) esp_camera_fb_return(fb);
+    return false;
+  }
+
+  HTTPClient http;
+  WiFiClientSecure client;
+
+  if (useTlsInsecure) {
+    client.setInsecure();
+  }
+
+  http.setTimeout(httpTimeoutMs);
+
+  // Para HTTP (sem TLS), use WiFiClient ao invés do WiFiClientSecure.
+  // Aqui estamos usando begin com client (serve para https; em http também funciona em geral).
+  if (!http.begin(client, LPR_API_URL)) {
+    esp_camera_fb_return(fb);
+    return false;
+  }
+
+  http.addHeader("Content-Type", "image/jpeg");
+
+  int code = http.POST(fb->buf, fb->len);
+
+  esp_camera_fb_return(fb);
+
+  if (code <= 0) {
+    http.end();
+    return false;
+  }
+
+  String body = http.getString();
+  http.end();
+
+  // Espera JSON: {"plate":"ABC1D23"} (ajuste aqui se seu JSON for diferente)
+  StaticJsonDocument<512> doc;
+  DeserializationError err = deserializeJson(doc, body);
+  if (err) {
+    return false;
+  }
+
+  // tenta pegar "plate" ou "placa"
+  const char* plate = doc["plate"] | doc["placa"] | "";
+  if (plate && String(plate).length() > 0) {
+    outPlate = normalizePlate(String(plate));
+    return true;
+  }
+
+  return false;
+}
+
+bool fetchApprovedListContains(const String &plate) {
+  HTTPClient http;
+  WiFiClientSecure client;
+
+  if (useTlsInsecure) {
+    client.setInsecure();
+  }
+
+  http.setTimeout(httpTimeoutMs);
+
+  if (!http.begin(client, APPROVED_LIST_URL)) {
+    return false;
+  }
+
+  int code = http.GET();
+  if (code <= 0) {
+    http.end();
+    return false;
+  }
+
+  String body = http.getString();
+  http.end();
+
+  // Aceita:
+  // 1) {"approved":["ABC1D23","DEF4G56"]}
+  // 2) ["ABC1D23","DEF4G56"]
+  StaticJsonDocument<4096> doc;
+  DeserializationError err = deserializeJson(doc, body);
+  if (err) {
+    return false;
+  }
+
+  if (doc.is<JsonArray>()) {
+    for (JsonVariant v : doc.as<JsonArray>()) {
+      String p = normalizePlate(v.as<String>());
+      if (p == plate) return true;
+    }
+    return false;
+  }
+
+  // objeto
+  JsonArray arr = doc["approved"].as<JsonArray>();
+  if (!arr.isNull()) {
+    for (JsonVariant v : arr) {
+      String p = normalizePlate(v.as<String>());
+      if (p == plate) return true;
+    }
+  }
+
+  // opcional: suportar {"plates":[...]} também
+  JsonArray arr2 = doc["plates"].as<JsonArray>();
+  if (!arr2.isNull()) {
+    for (JsonVariant v : arr2) {
+      String p = normalizePlate(v.as<String>());
+      if (p == plate) return true;
+    }
+  }
+
+  return false;
+}
+
+void pulseOutput(unsigned long durationMs) {
+  digitalWrite(PULSE_PIN, HIGH);
+  delay(durationMs);
+  digitalWrite(PULSE_PIN, LOW);
+}
+
+
+// ======== SETUP / LOOP ========
+
+unsigned long lastCapture = 0;
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  pinMode(PULSE_PIN, OUTPUT);
+  digitalWrite(PULSE_PIN, LOW);
+
+  if (!connectWiFi()) {
+    // Se não conectar, reinicia ou fica tentando — aqui vou tentar pra sempre
+    while (!connectWiFi()) {
+      delay(1000);
+    }
+  }
+
+  if (!initCamera()) {
+    // câmera falhou — trava aqui
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  Serial.println("Pronto: WiFi + Camera OK");
+}
+
+void loop() {
+  if (millis() - lastCapture < captureIntervalMs) {
+    delay(10);
+    return;
+  }
+  lastCapture = millis();
+
+  if (WiFi.status() != WL_CONNECTED) {
+    connectWiFi();
+    return;
+  }
+
+  String plate;
+  bool okRead = httpPostImageGetPlate(plate);
+  if (!okRead) {
+    Serial.println("Falha ao ler placa pela API.");
+    return;
+  }
+
+  Serial.print("Placa lida: ");
+  Serial.println(plate);
+
+  bool allowed = fetchApprovedListContains(plate);
+  if (allowed) {
+    Serial.println("Placa APROVADA -> pulso!");
+    pulseOutput(pulseDurationMs);
+  } else {
+    Serial.println("Placa NAO aprovada.");
+  }
+}
